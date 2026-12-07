@@ -9,6 +9,13 @@ Adaptive plant care app — an event-anchored watering/fertilizing tracker that 
 
 Both talk to the **same Firebase project `plantaroo-204ca`** (per-user isolation via `firestore.rules`), so a signed-in account syncs across web + mobile. The native app ports the web app's data model, learning algorithm, and seasonal/soil/fertilize logic **verbatim** (`app/src/logic/`). It is **local-first for plant profiles** — a bundled ~350-entry plant+herb DB (`app/src/logic/profiles.ts`) replaces the Claude API entirely ($0, offline); unknown plants fall back to editable manual defaults. Watering reminders are on-device local notifications (no server). Auth = Sign in with Apple (required by App Store 4.8) + Google. In-app account deletion is implemented (required by 5.1.1). Built on the Liftaroo Expo stack; **always `npm install --legacy-peer-deps`**. The native app does NOT seed Jamal's 28 plants and does NOT use the Render Claude API.
 
+## Cloud AI on Claude — added 2026-12-07
+
+The same `local-ai/` server also runs on **Render as `plantaroo-ai`** (`https://plantaroo-ai.onrender.com`, see `render.yaml`) with `AI_BACKEND=claude`: identify/profile/diagnose go to **Claude Sonnet 5.5** (`lib/claude.js`), billed to Jamal's Anthropic Console org (monthly $200 promo API credit). Routes, prompts, normalizers, auth and per-uid limits are shared verbatim with the Ollama backend. The app (`localAi.ts`) tries **cloud first, then the PC**, then the bundled DB.
+- **Spend cap:** `lib/spend.js` estimates $ from token usage and turns Claude off (503 `ai_budget_exhausted`, `/health` ok=false) once the month passes `AI_MONTHLY_CAP_USD` (default 150). The running total persists in Firestore `aiSpend/{YYYY-MM}` via `FIREBASE_SERVICE_ACCOUNT`; if that store is configured but unreadable it fails **closed**. A Console spend limit is the authoritative backstop.
+- ~0.8¢ per call measured (2–4 s). Live test: `node local-ai/test/claude-live.mjs` (costs ~2¢).
+- This deliberately relaxes the old strict-$0 rule for photo AI only, paid from promo credit. Privacy policy updated to name Anthropic.
+
 ## Local AI (photo plant-ID + tailored schedules) — added 2026-09-12
 
 Runs on **Jamal's PC**, $0: Ollama `qwen2.5vl:7b` (vision, ~6 GB VRAM) behind `local-ai/` (Express, 127.0.0.1:3100), exposed publicly via **Tailscale Funnel** at `https://jamal.taila00dc9.ts.net`. The iOS app (`app/src/lib/localAi.ts`, used by `AddPlantScreen`) calls:

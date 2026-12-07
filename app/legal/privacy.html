@@ -40,7 +40,7 @@
       <h1>Plantaroo — Privacy Policy</h1>
     </div>
 
-    <p class="muted">Last updated: September 2026</p>
+    <p class="muted">Last updated: December 2026</p>
 
     <p>
       Plantaroo is a plant-care tracker. We built it to be quiet and respectful of
@@ -76,14 +76,19 @@
     <h2>Plant identification and care suggestions</h2>
     <p>
       When you add a plant with a photo, the app can identify the plant and suggest
-      a care schedule. To do this, the photo (reduced in size) and the plant's name,
-      light and soil settings are sent over an encrypted connection to a server we
-      operate ourselves. That server runs an AI model on our own hardware; nothing is
-      sent to a third-party AI provider. Photos are processed in memory only — they
-      are <strong>never stored, logged or used for training</strong> — and are
-      discarded as soon as the answer is returned. The request is tied to your
-      signed-in account only to prevent abuse. If the server is unavailable, the app
-      uses its built-in plant database and nothing is sent.
+      a care schedule, and a plant's "Check plant health" option can look at a photo
+      for signs of over- or underwatering. To do this, the photo (reduced in size) and
+      the plant's name, light, soil, pot and recent watering details are sent over an
+      encrypted connection to a server we operate. That server passes the request to
+      an AI model: usually Claude, from Anthropic, our AI provider, and otherwise a
+      model running on our own hardware. Our server processes photos in memory only.
+      It <strong>never stores or logs them</strong> and discards them as soon as the
+      answer is returned. Anthropic handles these requests under its commercial terms:
+      it does not use them to train its models, and it may keep them for a limited
+      time for safety and abuse monitoring. Requests do not include your name or
+      email. They are tied to your signed-in account on our server only to prevent
+      abuse. If the AI service is unavailable, the app uses its built-in plant
+      database and nothing is sent.
     </p>
 
     <h2>Sharing features</h2>

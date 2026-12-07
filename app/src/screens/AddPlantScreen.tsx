@@ -65,6 +65,7 @@ import {
   identifyPlant,
   generateProfile,
   localAiAvailable,
+  warmAi,
   type IdentifyCandidate,
   type AiProfile,
 } from '../lib/localAi';
@@ -123,8 +124,10 @@ export function AddPlantScreen() {
   const potRef = useRef(pot);
   potRef.current = pot;
 
+  // Wake the cloud AI server (it sleeps when idle) while the user fills the form.
   // Abort in-flight identify/tailor requests and cancel the debounce on unmount.
   useEffect(() => {
+    warmAi();
     return () => {
       identifyAbortRef.current?.abort();
       tailorAbortRef.current?.abort();

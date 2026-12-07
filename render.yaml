@@ -19,3 +19,33 @@ services:
         sync: false
       - key: NODE_ENV
         value: production
+
+  # Claude-backed photo ID / care profiles / health checks for the iOS app.
+  # Same code as local-ai/ on Jamal's PC (Ollama), switched by AI_BACKEND.
+  - type: web
+    name: plantaroo-ai # https://plantaroo-ai.onrender.com
+    runtime: node
+    plan: free
+    branch: ios-app
+    rootDir: local-ai
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: AI_BACKEND
+        value: claude
+      - key: CLAUDE_MODEL
+        value: claude-sonnet-5-5
+      - key: AI_MONTHLY_CAP_USD
+        value: "150" # estimated $/month; Claude switches off above this
+      - key: HOST
+        value: 0.0.0.0
+      # Render's proxy hides client IPs, so the per-IP bucket is effectively global here.
+      - key: IP_RATE_CAPACITY
+        value: "240"
+      - key: ANTHROPIC_API_KEY
+        sync: false # paste in the Render dashboard
+      - key: FIREBASE_SERVICE_ACCOUNT
+        sync: false # service-account JSON, so the monthly spend survives restarts
+      - key: NODE_ENV
+        value: production

@@ -1,6 +1,6 @@
 /**
  * Local AI service client — photo identification + AI-tailored care profiles.
- * Talks to the local-ai server (Ollama-backed) over Jamal's Tailscale net.
+ * Talks to the Claude-backed cloud server first, then the Ollama-backed one on Jamal's PC.
  * Every call requires a signed-in Firebase user (Authorization: Bearer <ID token>).
  *
  * Contract: never throw to the UI. Every export resolves to a typed result
@@ -9,6 +9,7 @@
 import { currentUser } from './auth';
 import type { MoisturePref, FertType, WaterSource, SoilType, LightType, PotSize, PotMaterial } from '../types';
 
+export const CLOUD_AI_URL = 'https://plantaroo-ai.onrender.com';
 export const LOCAL_AI_URL = 'https://jamal.taila00dc9.ts.net';
 
 export type LocalAiFailureReason = 'offline' | 'rate_limited' | 'busy' | 'not_plant' | 'error';
@@ -141,110 +142,110 @@ function reasonFromStatus(status: number, body: any): LocalAiFailureReason {
   return 'error';
 }
 
-/** GET /health, cached for 60s so callers can cheaply gate UI on availability. */
-let healthCache: { at: number; ok: boolean } | null = null;
+/**
+ * Two interchangeable servers run the same API (local-ai/server.js):
+ *  - CLOUD: Render, backed by Claude. Always reachable, but sleeps when idle
+ *    (first wake ~30–50 s) and turns itself off past its monthly spend cap.
+ *  - LOCAL: Jamal's PC via Tailscale Funnel, backed by Ollama. Free, PC-dependent.
+ * Calls go to the cloud first and fall back to the PC on any server-side failure.
+ */
+const BASES = [CLOUD_AI_URL, LOCAL_AI_URL] as const;
 
-export async function localAiAvailable(): Promise<boolean> {
+/** GET /health per server. Positive results cached 60 s; a failed cloud probe
+ *  only 10 s, because the probe itself wakes a sleeping Render instance. */
+const healthCache = new Map<string, { at: number; ok: boolean }>();
+
+async function serverHealthy(base: string): Promise<boolean> {
   const now = Date.now();
-  if (healthCache && now - healthCache.at < 60_000) return healthCache.ok;
+  const cached = healthCache.get(base);
+  const ttl = cached?.ok || base !== CLOUD_AI_URL ? 60_000 : 10_000;
+  if (cached && now - cached.at < ttl) return cached.ok;
+  let ok = false;
   try {
-    const ok = await withTimeout(async (signal) => {
-      const res = await fetch(`${LOCAL_AI_URL}/health`, { signal });
+    ok = await withTimeout(async (signal) => {
+      const res = await fetch(`${base}/health`, { signal });
       if (!res.ok) return false;
       const body = await res.json().catch(() => null);
       return !!body?.ok;
     }, 4_000);
-    healthCache = { at: now, ok };
-    return ok;
   } catch {
-    healthCache = { at: now, ok: false };
-    return false;
+    ok = false;
   }
+  healthCache.set(base, { at: now, ok });
+  return ok;
+}
+
+/** True if either server can take a request. */
+export async function localAiAvailable(): Promise<boolean> {
+  const results = await Promise.all(BASES.map(serverHealthy));
+  return results.some(Boolean);
+}
+
+/** Fire-and-forget: nudge the cloud server awake before the user needs it. */
+export function warmAi(): void {
+  fetch(`${CLOUD_AI_URL}/health`).catch(() => {});
+}
+
+async function postWithFallback<T>(
+  path: string,
+  payload: unknown,
+  timeoutMs: number,
+  validate: (body: any) => T | null,
+  externalSignal?: AbortSignal,
+): Promise<LocalAiResult<T>> {
+  const headers = await authHeaders();
+  if (!headers) return { ok: false, reason: 'offline' };
+  const body = JSON.stringify(payload);
+  let last: LocalAiResult<T> = { ok: false, reason: 'offline' };
+  for (const base of BASES) {
+    if (externalSignal?.aborted) return last;
+    if (!(await serverHealthy(base))) continue;
+    try {
+      const res = await withTimeout(
+        (signal) => fetch(`${base}${path}`, { method: 'POST', headers, body, signal }),
+        timeoutMs,
+        externalSignal,
+      );
+      const json = await res.json().catch(() => null);
+      if (res.ok) {
+        const validated = validate(json);
+        if (validated) return { ok: true, data: validated };
+        last = { ok: false, reason: 'error' };
+      } else {
+        last = { ok: false, reason: reasonFromStatus(res.status, json), retryAfterS: json?.retry_after_s };
+        // Out of budget / down: stop routing here until the next health check.
+        if (res.status === 503) healthCache.set(base, { at: Date.now(), ok: false });
+      }
+    } catch {
+      if (externalSignal?.aborted) return { ok: false, reason: 'offline' };
+      last = { ok: false, reason: 'offline' };
+      healthCache.set(base, { at: Date.now(), ok: false });
+    }
+  }
+  return last;
 }
 
 export async function identifyPlant(
   imageDataUri: string,
   opts?: { signal?: AbortSignal },
 ): Promise<LocalAiResult<IdentifyResult>> {
-  const headers = await authHeaders();
-  if (!headers) return { ok: false, reason: 'offline' };
-  try {
-    const res = await withTimeout(
-      (signal) =>
-        fetch(`${LOCAL_AI_URL}/api/identify`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ image: imageDataUri }),
-          signal,
-        }),
-      70_000,
-      opts?.signal,
-    );
-    const body = await res.json().catch(() => null);
-    if (!res.ok) return { ok: false, reason: reasonFromStatus(res.status, body), retryAfterS: body?.retry_after_s };
-    const validated = validateIdentifyResult(body);
-    if (!validated) return { ok: false, reason: 'error' };
-    if (validated.candidates.length === 0) return { ok: false, reason: 'not_plant' };
-    return { ok: true, data: validated };
-  } catch {
-    return { ok: false, reason: 'offline' };
-  }
+  const result = await postWithFallback('/api/identify', { image: imageDataUri }, 70_000, validateIdentifyResult, opts?.signal);
+  if (result.ok && result.data.candidates.length === 0) return { ok: false, reason: 'not_plant' };
+  return result;
 }
 
 export async function generateProfile(
   params: ProfileParams,
   opts?: { signal?: AbortSignal },
 ): Promise<LocalAiResult<AiProfile>> {
-  const headers = await authHeaders();
-  if (!headers) return { ok: false, reason: 'offline' };
-  try {
-    const res = await withTimeout(
-      (signal) =>
-        fetch(`${LOCAL_AI_URL}/api/profile`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(params),
-          signal,
-        }),
-      60_000,
-      opts?.signal,
-    );
-    const body = await res.json().catch(() => null);
-    if (!res.ok) return { ok: false, reason: reasonFromStatus(res.status, body), retryAfterS: body?.retry_after_s };
-    const validated = validateAiProfile(body);
-    if (!validated) return { ok: false, reason: 'error' };
-    return { ok: true, data: validated };
-  } catch {
-    return { ok: false, reason: 'offline' };
-  }
+  return postWithFallback('/api/profile', params, 60_000, validateAiProfile, opts?.signal);
 }
 
 export async function diagnosePlant(
   params: DiagnoseParams,
   opts?: { signal?: AbortSignal },
 ): Promise<LocalAiResult<DiagnoseResult>> {
-  const headers = await authHeaders();
-  if (!headers) return { ok: false, reason: 'offline' };
-  try {
-    const res = await withTimeout(
-      (signal) =>
-        fetch(`${LOCAL_AI_URL}/api/diagnose`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(params),
-          signal,
-        }),
-      70_000,
-      opts?.signal,
-    );
-    const body = await res.json().catch(() => null);
-    if (!res.ok) return { ok: false, reason: reasonFromStatus(res.status, body), retryAfterS: body?.retry_after_s };
-    const validated = validateDiagnoseResult(body);
-    if (!validated) return { ok: false, reason: 'error' };
-    return { ok: true, data: validated };
-  } catch {
-    return { ok: false, reason: 'offline' };
-  }
+  return postWithFallback('/api/diagnose', params, 70_000, validateDiagnoseResult, opts?.signal);
 }
 
 // ---- validation helpers — coerce/reject defensively before trusting the model output ----

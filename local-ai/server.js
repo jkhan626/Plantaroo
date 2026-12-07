@@ -32,6 +32,8 @@ import { requireAuth, isLoopback, certStatus } from './lib/auth.js';
 import { clientIp, forwardedHopCount } from './lib/clientip.js';
 import { RateLimiter, IpBucket, Semaphore } from './lib/limits.js';
 import { chatJson, checkOllama, warmModel, OllamaError } from './lib/ollama.js';
+import { claudeChatJson, claudeConfigured } from './lib/claude.js';
+import { SpendTracker } from './lib/spend.js';
 import {
   IDENTIFY_SYSTEM,
   IDENTIFY_USER,
@@ -59,6 +61,12 @@ const OLLAMA_URL = (process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(
 const MODEL = process.env.MODEL || 'qwen2.5vl:7b';
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'plantaroo-204ca';
 const DEV_ALLOW_NO_AUTH = process.env.DEV_ALLOW_NO_AUTH === '1';
+// 'ollama' (default, Jamal's PC) or 'claude' (the Render deploy, billed to the
+// Anthropic account). Same routes, prompts, limits and normalizers either way.
+const AI_BACKEND = process.env.AI_BACKEND === 'claude' ? 'claude' : 'ollama';
+const IS_CLAUDE = AI_BACKEND === 'claude';
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
+const AI_MONTHLY_CAP_USD = Number(process.env.AI_MONTHLY_CAP_USD || 150);
 const TAILSCALE_EXE = process.env.TAILSCALE_EXE || 'C:\\Program Files\\Tailscale\\tailscale.exe';
 
 const BODY_LIMIT = '4mb';
@@ -83,13 +91,16 @@ const DIAGNOSE_RETRY_TIMEOUT_MS = 15_000;
 const SERVER_REQUEST_TIMEOUT_MS = 80_000;
 const SERVER_HEADERS_TIMEOUT_MS = 80_000;
 
-const MAX_CONCURRENT_GENERATIONS = 2;
+// A GPU holds 2 generations; the Claude API has no such limit, so allow more there.
+const MAX_CONCURRENT_GENERATIONS = Number(process.env.MAX_CONCURRENT_GENERATIONS || (IS_CLAUDE ? 8 : 2));
 // Waiters beyond this get an instant 503 instead of parking in memory. With a
 // 15 s wait and 2 slots, 8 waiters is already more backlog than a single-user
 // service can usefully drain.
 const MAX_GENERATION_QUEUE = 8;
 
-const IP_RATE_CAPACITY = 30;
+// Behind Render's proxy every caller shares one socket address (see clientip.js),
+// so the per-client bucket is really a second global bucket there: raise it via env.
+const IP_RATE_CAPACITY = Number(process.env.IP_RATE_CAPACITY || 30);
 const IP_RATE_WINDOW_MS = 60_000;
 const IP_RATE_MAX_KEYS = 5000;
 
@@ -177,6 +188,33 @@ setInterval(() => {
 }, 60 * 60 * 1000).unref();
 setInterval(() => ipBucket.sweep(), 5 * 60 * 1000).unref();
 
+// ------------------------------------------------------ backend dispatch
+
+const spend = IS_CLAUDE
+  ? new SpendTracker({
+      capUsd: AI_MONTHLY_CAP_USD,
+      serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT,
+      log,
+    })
+  : null;
+
+/**
+ * One model call, Ollama-shaped in and out. The Claude path ignores
+ * temperature (fixed on that model) and bills the monthly spend tracker.
+ */
+function generate({ effort, mime, temperature, ...o }) {
+  if (IS_CLAUDE) {
+    return claudeChatJson({
+      ...o,
+      model: CLAUDE_MODEL,
+      mime,
+      effort: effort || 'low',
+      onUsage: (usage, model) => spend.record(usage, model),
+    });
+  }
+  return chatJson({ ...o, baseUrl: OLLAMA_URL, model: MODEL, temperature });
+}
+
 // ----------------------------------------------- cached Ollama health probe
 
 let healthCache = { at: 0, reachable: false, modelPresent: false };
@@ -188,6 +226,11 @@ let healthInflight = null;
  * hitting the Ollama daemon once per inbound request.
  */
 function ollamaHealth() {
+  if (IS_CLAUDE) {
+    // "Present" = key set and still under this month's cap.
+    const up = claudeConfigured() && spend.allowed();
+    return Promise.resolve({ at: Date.now(), reachable: up, modelPresent: up });
+  }
   if (Date.now() - healthCache.at < HEALTH_CACHE_MS) return Promise.resolve(healthCache);
   if (healthInflight) return healthInflight;
   healthInflight = checkOllama({ baseUrl: OLLAMA_URL, model: MODEL })
@@ -293,11 +336,24 @@ app.get('/health', async (_req, res) => {
   res.set('Cache-Control', 'no-store');
   // Public surface: liveness plus one boolean. No model name, no uptime, no
   // build detail — an unauthenticated caller learns nothing about this box.
-  return res.json({ ok: true, ollama: h.reachable && h.modelPresent });
+  const up = h.reachable && h.modelPresent;
+  // On Claude, ok=false tells the app to use the PC or its bundled data instead.
+  return res.json({ ok: IS_CLAUDE ? up : true, ollama: up });
 });
 
 // 3. Auth. Headers only, before any body is read.
 app.use('/api', requireAuth({ projectId: FIREBASE_PROJECT_ID, devAllowNoAuth: DEV_ALLOW_NO_AUTH, log }));
+
+// 3b. Claude spend cap: refuse before reading a body or charging a quota.
+if (IS_CLAUDE) {
+  app.use('/api', async (req, res, next) => {
+    if (req.method !== 'POST') return next();
+    await spend.ready;
+    if (claudeConfigured() && spend.allowed()) return next();
+    res.set('Retry-After', '3600');
+    return res.status(503).json({ error: 'ai_budget_exhausted' });
+  });
+}
 
 // 4. Content-type gate — after auth, so an anonymous caller gets a bare 401 and
 //    no hints about what the API expects.
@@ -485,7 +541,9 @@ app.get('/api/status', async (req, res) => {
     ok: true,
     ollama: h.reachable && h.modelPresent,
     ollama_reachable: h.reachable,
-    model: MODEL,
+    backend: AI_BACKEND,
+    model: IS_CLAUDE ? CLAUDE_MODEL : MODEL,
+    ...(IS_CLAUDE ? { spend: spend.status() } : {}),
     model_present: h.modelPresent,
     health_cached_age_s: Math.round((Date.now() - healthCache.at) / 1000),
     uptime_s: Math.round((Date.now() - STARTED_AT) / 1000),
@@ -545,12 +603,11 @@ app.post('/api/identify', async (req, res) => {
         return res.status(img.status).json(payload);
       }
 
-      const out = await chatJson({
-        baseUrl: OLLAMA_URL,
-        model: MODEL,
+      const out = await generate({
         timeoutMs: IDENTIFY_TIMEOUT_MS,
         temperature: 0.2,
         numPredict: 400,
+        mime: img.mime,
         signal: watch.signal,
         messages: [
           { role: 'system', content: IDENTIFY_SYSTEM },
@@ -614,9 +671,7 @@ app.post('/api/profile', async (req, res) => {
         { role: 'user', content: userPrompt },
       ];
 
-      const first = await chatJson({
-        baseUrl: OLLAMA_URL,
-        model: MODEL,
+      const first = await generate({
         timeoutMs: PROFILE_FIRST_TIMEOUT_MS,
         temperature: 0.1,
         numPredict: 700,
@@ -629,9 +684,7 @@ app.post('/api/profile', async (req, res) => {
         // One corrective round-trip before giving up. Its budget is deliberately
         // tighter than the first attempt so the pair still fits the client cap.
         retried = true;
-        const second = await chatJson({
-          baseUrl: OLLAMA_URL,
-          model: MODEL,
+        const second = await generate({
           timeoutMs: PROFILE_RETRY_TIMEOUT_MS,
           temperature: 0.1,
           numPredict: 700,
@@ -732,12 +785,12 @@ app.post('/api/diagnose', async (req, res) => {
         return res.status(img.status).json(payload);
       }
 
-      const first = await chatJson({
-        baseUrl: OLLAMA_URL,
-        model: MODEL,
+      const first = await generate({
         timeoutMs: DIAGNOSE_FIRST_TIMEOUT_MS,
         temperature: 0.2,
         numPredict: 700,
+        mime: img.mime,
+        effort: 'medium',
         signal: watch.signal,
         messages: [
           { role: 'system', content: DIAGNOSE_SYSTEM },
@@ -752,9 +805,7 @@ app.post('/api/diagnose', async (req, res) => {
         // made, and re-sending the photo would buy a second vision-encode pass
         // that does not fit the timeout budget.
         retried = true;
-        const second = await chatJson({
-          baseUrl: OLLAMA_URL,
-          model: MODEL,
+        const second = await generate({
           timeoutMs: DIAGNOSE_RETRY_TIMEOUT_MS,
           temperature: 0.2,
           numPredict: 700,
@@ -891,7 +942,8 @@ const server = app.listen(PORT, HOST, async () => {
     evt: 'listening',
     host: HOST,
     port: PORT,
-    model: MODEL,
+    backend: AI_BACKEND,
+    model: IS_CLAUDE ? CLAUDE_MODEL : MODEL,
     ollama_url: OLLAMA_URL,
     project: FIREBASE_PROJECT_ID,
   });
@@ -903,6 +955,11 @@ const server = app.listen(PORT, HOST, async () => {
         'Tailscale Funnel proxies public traffic to loopback, so this must never be set on a ' +
         `machine with a Funnel/serve config. Startup check — ${funnelCheckResult}.`,
     });
+  }
+  if (IS_CLAUDE) {
+    await spend.ready;
+    log({ evt: 'claude_ready', model: CLAUDE_MODEL, key_set: claudeConfigured(), spend: spend.status() });
+    return;
   }
   const health = await checkOllama({ baseUrl: OLLAMA_URL, model: MODEL });
   healthCache = { at: Date.now(), reachable: health.reachable, modelPresent: health.modelPresent };
