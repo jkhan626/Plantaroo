@@ -42,6 +42,8 @@ import {
   Repot as RepotIcon,
   Trash,
   Camera,
+  Plus,
+  Minus,
 } from '../ui/icons';
 import {
   getClampedInterval,
@@ -51,6 +53,10 @@ import {
   getDaysUntilDue,
   relativeDayLabel,
   isSnoozed,
+  getEffectiveIntervalDays,
+  canAdjustSchedule,
+  MIN_SCHEDULE_DAYS,
+  MAX_SCHEDULE_DAYS,
 } from '../logic/schedule';
 import {
   SOIL_TABLE,
@@ -70,6 +76,7 @@ import {
   repotPlant,
   undoAction,
   removeHistoryEntry,
+  setWateringCadence,
 } from '../logic/actions';
 import { isWinterFeedPause } from '../logic/fertilize';
 import {
@@ -164,6 +171,14 @@ export function PlantDetailScreen() {
   }, []);
 
   const insets = useSafeAreaInsets();
+
+  // "Water every N days" stepper. Shows the pending target right away while the
+  // write lands, then falls back to the computed cadence once it matches.
+  const [cadencePending, setCadencePending] = useState<number | null>(null);
+  const cadenceNow = plant ? Math.max(MIN_SCHEDULE_DAYS, Math.round(getEffectiveIntervalDays(plant))) : 0;
+  useEffect(() => {
+    if (cadencePending !== null && cadencePending === cadenceNow) setCadencePending(null);
+  }, [cadencePending, cadenceNow]);
 
   if (!plant) return <SafeAreaView style={styles.root} />;
 
@@ -274,6 +289,18 @@ export function PlantDetailScreen() {
       message: 'Repotted — no fertilizer for 2 weeks',
       kind: 'info',
       onUndo: async () => undoAction(undo),
+    });
+  }
+
+  function stepCadence(delta: -1 | 1) {
+    if (!plant) return;
+    const base = cadencePending ?? cadenceNow;
+    const next = Math.max(MIN_SCHEDULE_DAYS, Math.min(MAX_SCHEDULE_DAYS, base + delta));
+    if (next === base) return;
+    setCadencePending(next);
+    setWateringCadence(plant.id, next).catch(() => {
+      setCadencePending(null);
+      toast.show({ message: 'Couldn’t save the schedule', kind: 'info' });
     });
   }
 
@@ -710,6 +737,20 @@ export function PlantDetailScreen() {
         <Section title="Schedule">
           <Row label="Last watered" value={relativeDayLabel(plant.last_watered)} onPress={() => setDateOpen(true)} />
           <Row label="Next due" value={formatDueDate(plant)} valueColor={dueColor} />
+          {canAdjustSchedule(plant) ? (
+            <CadenceRow
+              days={cadencePending ?? cadenceNow}
+              note={
+                seasonal !== 1
+                  ? `Includes ${getSeasonLabel().toLowerCase()} slowdown · keeps learning from your waterings`
+                  : 'Keeps learning from your waterings'
+              }
+              onLess={() => stepCadence(1)}
+              onMore={() => stepCadence(-1)}
+            />
+          ) : (
+            <Row label="Water every" value="2 days · kept moist" />
+          )}
           <Row label="Learned interval" value={`${interval.toFixed(1)} days`} />
           <Row label="Seasonal" value={`${seasonal.toFixed(2)}× · ${getSeasonLabel()}`} />
           <Row label="Waterings logged" value={String(plant.watering_count || 0)} last />
@@ -720,7 +761,7 @@ export function PlantDetailScreen() {
           <Row label="Moisture" value={displayLabel(plant.moisture_pref)} onPress={() => openEditor('moisture_pref')} />
           <Row
             label="Baseline interval"
-            value={`${plant.species_baseline_days} days`}
+            value={`${Math.round(plant.species_baseline_days * 10) / 10} days`}
             onPress={Platform.OS === 'ios' ? () => editNumber('species_baseline_days', 'Baseline days between waterings') : undefined}
           />
           <Row label="Fertilizer" value={displayLabel(plant.fert_type)} onPress={() => openEditor('fert_type')} />
@@ -1063,6 +1104,59 @@ function Row({
   return onPress ? <Pressable onPress={onPress}>{content}</Pressable> : content;
 }
 
+/**
+ * "Water every N days" with − (more often) / + (less often). Steps of one day;
+ * the change rescales the plant's baseline and learned gaps together, so the
+ * number shown is exactly what drives the next due date.
+ */
+function CadenceRow({
+  days,
+  note,
+  onMore,
+  onLess,
+}: {
+  days: number;
+  note: string;
+  onMore: () => void;
+  onLess: () => void;
+}) {
+  const atMin = days <= MIN_SCHEDULE_DAYS;
+  const atMax = days >= MAX_SCHEDULE_DAYS;
+  return (
+    <View style={styles.cadenceRow}>
+      <View style={styles.cadenceText}>
+        <Text style={styles.cadenceLabel}>Water every</Text>
+        <Text style={styles.cadenceNote}>{note}</Text>
+      </View>
+      <View style={styles.cadenceStepper}>
+        <Pressable
+          style={[styles.cadenceBtn, atMin && styles.cadenceBtnOff]}
+          onPress={onMore}
+          disabled={atMin}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="Water more often"
+        >
+          <Minus size={16} color={colors.green} />
+        </Pressable>
+        <Text style={styles.cadenceValue} accessibilityLiveRegion="polite">
+          {days === 1 ? '1 day' : `${days} days`}
+        </Text>
+        <Pressable
+          style={[styles.cadenceBtn, atMax && styles.cadenceBtnOff]}
+          onPress={onLess}
+          disabled={atMax}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="Water less often"
+        >
+          <Plus size={16} color={colors.green} />
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
 function ActionBtn({
   label,
   tint,
@@ -1278,6 +1372,35 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.border,
   },
   rowLabel: { color: colors.textSecondary, fontSize: font.size.md },
+  cadenceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 12,
+    gap: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
+  cadenceText: { flex: 1 },
+  cadenceLabel: { color: colors.textPrimary, fontSize: font.size.md, fontWeight: font.weight.medium },
+  cadenceNote: { color: colors.textTertiary, fontSize: font.size.xs, marginTop: 2 },
+  cadenceStepper: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  cadenceBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: colors.surfaceElevated,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  cadenceBtnOff: { opacity: 0.35 },
+  cadenceValue: {
+    color: colors.textPrimary,
+    fontSize: font.size.md,
+    fontWeight: font.weight.semibold,
+    minWidth: 64,
+    textAlign: 'center',
+  },
   rowValue: { color: colors.textPrimary, fontSize: font.size.md, fontWeight: font.weight.medium },
 
   notes: {
