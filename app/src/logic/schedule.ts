@@ -70,6 +70,71 @@ export function getNextDueDate(plant: Plant): Date | null {
   return new Date(last.getTime() + effective * MS_PER_DAY);
 }
 
+// ---- owner schedule adjustment ("water more / less often") -------------
+/** Bounds for the "every N days" control. */
+export const MIN_SCHEDULE_DAYS = 1;
+export const MAX_SCHEDULE_DAYS = 90;
+const MAX_ADJUSTMENTS_KEPT = 20;
+
+/** The cadence the owner actually experiences: clamped interval × season. */
+export function getEffectiveIntervalDays(plant: Plant): number {
+  return getClampedInterval(plant) * getSeasonalMultiplier(plant.light_type);
+}
+
+/** Carnivore peat is kept wet on a fixed 2-day check, so it can't be tuned. */
+export function canAdjustSchedule(plant: Plant): boolean {
+  const soil = SOIL_TABLE[plant.soil_type];
+  return !!soil && soil.mult !== null;
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * Rescale a plant's schedule so its effective cadence becomes `targetDays`.
+ *
+ * Every term of the interval math is linear in (baseline, gaps): the prior
+ * blend, the 0.5x–2x clamp and the seasonal multiplier all scale together. So
+ * multiplying the baseline AND the learned gaps by the same factor moves the
+ * displayed cadence by exactly that factor. Learning then carries on from the
+ * new rhythm: gaps observed after the change already match it, so the
+ * adjustment does not compound the way a stored multiplier on top of learning
+ * would. Mutates `plant`; never touches last_watered (or any stored due date —
+ * there is none). The seasonal multiplier stays display-time only.
+ */
+export function rescaleSchedule(plant: Plant, targetDays: number): number {
+  const current = getEffectiveIntervalDays(plant);
+  const target = Math.max(MIN_SCHEDULE_DAYS, Math.min(MAX_SCHEDULE_DAYS, targetDays));
+  if (!canAdjustSchedule(plant) || !(current > 0)) return 1;
+  const factor = target / current;
+  if (Math.abs(factor - 1) < 1e-6) return 1;
+
+  plant.species_baseline_days = round2(plant.species_baseline_days * factor);
+  plant.recent_valid_gaps = (plant.recent_valid_gaps || []).map((g) => round2(g * factor));
+  // A pending early-check is part of this cycle's cadence: move it the same way.
+  if (plant.check_after_days && plant.check_after_days > 0) {
+    plant.check_after_days = round2(plant.check_after_days * factor);
+  }
+  plant.current_interval = getLearnedInterval(plant);
+  const log = (plant.schedule_adjustments || []).slice();
+  log.push({ at: new Date().toISOString(), factor });
+  plant.schedule_adjustments = log.slice(-MAX_ADJUSTMENTS_KEPT);
+  return factor;
+}
+
+/**
+ * Product of the owner adjustments made after a gap ended at `iso`. A gap that
+ * was in the learning buffer when an adjustment happened got scaled by it, so a
+ * rebuild from raw history multiplies the recomputed gap by the same amount.
+ */
+export function adjustmentFactorAfter(plant: Plant, iso: string): number {
+  const t = new Date(iso).getTime();
+  let f = 1;
+  for (const a of plant.schedule_adjustments || []) {
+    if (new Date(a.at).getTime() > t) f *= a.factor;
+  }
+  return f;
+}
+
 /** YYYY-MM-DD in local time (matches the watering-summary convention). */
 function toYMD(date: Date): string {
   const y = date.getFullYear();

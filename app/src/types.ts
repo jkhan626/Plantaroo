@@ -59,6 +59,13 @@ export interface Plant extends PlantProfile {
    * one cycle — reset on every watering. Never feeds the learning model.
    */
   check_after_days?: number | null;
+  /**
+   * Owner's "water more / less often" adjustments, oldest first. Each one
+   * rescaled the baseline and the learning buffer by `factor` at time `at`.
+   * Kept so a history rebuild (unwater) can re-apply the same scaling to the
+   * gaps it recomputes from raw events. Never holds due dates or seasonal data.
+   */
+  schedule_adjustments?: Array<{ at: string; factor: number }>;
   /** Rationale from the AI-tailored schedule shown at add time, if generated. */
   ai_rationale?: string;
   /** Optional pot details — inform the tailored schedule; never required. */

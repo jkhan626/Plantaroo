@@ -10,6 +10,8 @@ import {
   getLearnedInterval,
   getNextDueDate,
   updateIntervalFromGap,
+  rescaleSchedule,
+  adjustmentFactorAfter,
 } from './schedule';
 import { isFeedDue } from './fertilize';
 import type { Plant, HistoryEntry, HistoryType, LateReason } from '../types';
@@ -276,6 +278,27 @@ export async function patchPlant(input: Plant, patch: Partial<Plant>): Promise<v
 }
 
 /**
+ * "Water more / less often": rescale the plant so its effective cadence becomes
+ * `targetDays` (see rescaleSchedule). Writes are serialized and always start
+ * from the latest cached plant, so quick repeated stepper taps never compute
+ * from a stale copy. No history entry: it's a setting, not a care event.
+ */
+let scheduleQueue: Promise<void> = Promise.resolve();
+export function setWateringCadence(plantId: number, targetDays: number): Promise<void> {
+  scheduleQueue = scheduleQueue
+    .catch(() => {})
+    .then(async () => {
+      const latest = getPlants().find((p) => p.id === plantId);
+      if (!latest) return;
+      const plant = clone(latest);
+      if (rescaleSchedule(plant, targetDays) === 1) return;
+      await dbPut('plants', plant);
+      writeWateringSummary(getPlants());
+    });
+  return scheduleQueue;
+}
+
+/**
  * Rebuild a plant's watering-derived state purely from its remaining history.
  * Used after an event is removed ("unwater") so the schedule self-corrects
  * regardless of which event was deleted.
@@ -310,7 +333,8 @@ export function recomputeWateringState(input: Plant, hist: HistoryEntry[]): Plan
     const cur = events[i];
     if (cur.type === 'Skipped' || cur.lateReason === 'Too busy') continue;
     const g = (new Date(cur.date).getTime() - new Date(events[i - 1].date).getTime()) / MS_PER_DAY;
-    if (g > 0) gaps.push(g);
+    // Re-apply any "more / less often" adjustment made after this gap.
+    if (g > 0) gaps.push(g * adjustmentFactorAfter(plant, cur.date));
   }
   plant.recent_valid_gaps = gaps.slice(-5);
 
